@@ -46,16 +46,50 @@ function scaleByPixelRatio(input) {
 const canvas = document.getElementsByTagName("canvas")[0];
 resizeCanvas();
 
-// Set the properties from the config file
+// Fallback used if animation-config.json can't be loaded (e.g. a flaky mobile
+// connection). Keep in sync with public/animation-config.json.
+const DEFAULT_CONFIG = {
+  SIM_RESOLUTION: 128,
+  DYE_RESOLUTION: 1024,
+  CAPTURE_RESOLUTION: 512,
+  DENSITY_DISSIPATION: 1,
+  VELOCITY_DISSIPATION: 1,
+  PRESSURE: 0.25,
+  PRESSURE_ITERATIONS: 20,
+  CURL: 0,
+  SPLAT_RADIUS: 0.15,
+  SPLAT_FORCE: 6000,
+  SHADING: true,
+  COLORFUL: true,
+  COLOR_UPDATE_SPEED: 10,
+  PAUSED: false,
+  INTRO_SPLASH: true,
+  BACK_COLOR: { r: 255, g: 255, b: 255 },
+  TRANSPARENT: false,
+  BLOOM: false,
+  BLOOM_ITERATIONS: 8,
+  BLOOM_RESOLUTION: 256,
+  BLOOM_INTENSITY: 0.8,
+  BLOOM_THRESHOLD: 0.6,
+  BLOOM_SOFT_KNEE: 0.7,
+  SUNRAYS: true,
+  SUNRAYS_RESOLUTION: 196,
+  SUNRAYS_WEIGHT: 1.0,
+};
+
+// Set the properties from the config file, falling back to the defaults
+// silently rather than interrupting the visitor with an alert
 fetch("animation-config.json")
-  .then((response) => response.json())
-  .then((config) => {
-    runSimulation(config);
+  .then((response) => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
   })
+  .then((config) => ({ ...DEFAULT_CONFIG, ...config }))
   .catch((error) => {
-    // Handle errors if the config fails to load
-    alert("Failed to load config. Check the file or network.");
-  });
+    console.warn("Using default animation config:", error);
+    return { ...DEFAULT_CONFIG };
+  })
+  .then(runSimulation);
 
 function runSimulation(config) {
   function pointerPrototype() {
@@ -1285,7 +1319,17 @@ function runSimulation(config) {
 
   let lastUpdateTime = Date.now();
   let colorUpdateTimer = 0.0;
+
+  // Virtual pointer for the mobile intro swipe. Kept out of `pointers` so it
+  // can't collide with the mouse pointer [0] or touch pointers [i + 1].
+  const introPointer = new pointerPrototype();
+  let introCancelled = false;
+
+  // Touch-start positions (texture coords) waiting to be splashed next frame
+  const tapQueue = [];
+
   update();
+  playIntroSwipe();
 
   function update() {
     const dt = calcDeltaTime();
@@ -1314,6 +1358,7 @@ function runSimulation(config) {
       pointers.forEach((p) => {
         p.color = generateColor();
       });
+      introPointer.color = generateColor();
     }
   }
 
@@ -1326,6 +1371,104 @@ function runSimulation(config) {
         splatPointer(p);
       }
     });
+
+    if (introPointer.moved) {
+      introPointer.moved = false;
+      splatPointer(introPointer);
+    }
+
+    while (tapQueue.length > 0) tapBurst(tapQueue.shift());
+  }
+
+  // A plain tap has no movement, so on its own it produces nothing. Emit a
+  // small radial burst so tapping (the most common mobile gesture) visibly
+  // does something.
+  function tapBurst({ x, y }) {
+    const COUNT = 6;
+    const FORCE = 300;
+    const OFFSET = 0.004;
+    const color = generateColor();
+    color.r *= 4.0;
+    color.g *= 4.0;
+    color.b *= 4.0;
+    const aspectRatio = canvas.width / canvas.height;
+    const start = Math.random() * Math.PI * 2;
+    for (let i = 0; i < COUNT; i++) {
+      const angle = start + (i / COUNT) * Math.PI * 2;
+      const cx = Math.cos(angle);
+      const cy = Math.sin(angle);
+      // Offset each splat in its own direction so the velocities push
+      // outwards rather than cancelling at the centre. Offsets are in texture
+      // coords, so x is divided by the aspect ratio to stay circular on screen.
+      // Velocity is in (square) sim cells, so it needs no correction: running
+      // it through correctDeltaX/Y squashes the burst into a vertical streak
+      // on portrait screens.
+      splat(
+        x + (cx * OFFSET) / aspectRatio,
+        y + cy * OFFSET,
+        cx * FORCE,
+        cy * FORCE,
+        color
+      );
+    }
+  }
+
+  // On touch devices there is no hover, so visitors never discover the effect.
+  // Play one scripted finger-like swipe shortly after load to show it reacts.
+  // Uses media queries rather than isMobile() because iPads send a desktop UA.
+  function playIntroSwipe() {
+    if (config.INTRO_SPLASH === false) return;
+    if (!window.matchMedia("(hover: none) and (pointer: coarse)").matches)
+      return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    const DELAY = 400;
+    const DURATION = 900;
+
+    setTimeout(() => {
+      if (introCancelled) return;
+      let start = null;
+
+      // Randomise each visit, within bounds that keep the swipe on screen
+      // and roughly around the heading
+      const rand = (min, max) => min + Math.random() * (max - min);
+      const fromLeft = Math.random() < 0.5;
+      const x0 = rand(0.05, 0.2);
+      const x1 = rand(0.8, 0.95);
+      const yStart = rand(0.2, 0.45);
+      const yEnd = rand(0.2, 0.45);
+      const amp = rand(0.04, 0.12) * (Math.random() < 0.5 ? -1 : 1);
+      const waves = rand(0.75, 1.75);
+      const phase = rand(0, Math.PI * 2);
+
+      const pathAt = (t) => {
+        // Ease-in-out, then a wavy line between the random endpoints
+        const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+        const ex = fromLeft ? e : 1 - e;
+        const x = x0 + (x1 - x0) * ex;
+        const wave = Math.sin(e * Math.PI * 2 * waves + phase) - Math.sin(phase);
+        const y = yStart + (yEnd - yStart) * e + amp * wave;
+        return [x * canvas.width, y * canvas.height];
+      };
+
+      const frame = (now) => {
+        if (introCancelled) {
+          updatePointerUpData(introPointer);
+          return;
+        }
+        if (start === null) {
+          start = now;
+          const [x, y] = pathAt(0);
+          updatePointerDownData(introPointer, -2, x, y);
+        }
+        const t = Math.min((now - start) / DURATION, 1);
+        const [x, y] = pathAt(t);
+        updatePointerMoveData(introPointer, x, y);
+        if (t < 1) requestAnimationFrame(frame);
+        else updatePointerUpData(introPointer);
+      };
+      requestAnimationFrame(frame);
+    }, DELAY);
   }
 
   function step(dt) {
@@ -1653,6 +1796,7 @@ function runSimulation(config) {
 
   canvas.addEventListener("touchstart", (e) => {
     e.preventDefault();
+    introCancelled = true;
     const touches = e.targetTouches;
     while (touches.length >= pointers.length)
       pointers.push(new pointerPrototype());
@@ -1660,6 +1804,13 @@ function runSimulation(config) {
       let posX = scaleByPixelRatio(touches[i].pageX);
       let posY = scaleByPixelRatio(touches[i].pageY);
       updatePointerDownData(pointers[i + 1], touches[i].identifier, posX, posY);
+    }
+    // Only new fingers get a burst, not ones already on the screen
+    for (const t of e.changedTouches) {
+      tapQueue.push({
+        x: scaleByPixelRatio(t.pageX) / canvas.width,
+        y: 1.0 - scaleByPixelRatio(t.pageY) / canvas.height,
+      });
     }
   });
 
