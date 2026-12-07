@@ -16,10 +16,13 @@
 }
 
 /* Reset */
-* {
+*,
+*::before,
+*::after {
     box-sizing: border-box;
     margin: 0;
     padding: 0;
+    user-select: none; /* stops long-press text selection while dragging the fluid */
 }
 
 html,
@@ -37,6 +40,7 @@ body {
 
 /* Canvas */
 canvas {
+    display: block;
     position: fixed;
     top: 0;
     left: 0;
